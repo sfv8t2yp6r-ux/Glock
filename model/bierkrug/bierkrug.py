@@ -1,184 +1,193 @@
-"""Billet-Bierkrug 0,5 l aus Aluminium (gefräster Maßkrug-Stil).
+"""Billet-Bierkrug 0,5 l aus Aluminium, Fertigteilmodell für 5-Achs-Simultanfräsen.
 
-Erzeugt bierkrug_0p5l.step, bierkrug_0p5l.stl und ein kompaktes Mesh (.bin)
-für den Web-Viewer. Benötigt: pip install cadquery numpy
+Nullpunkt: Mitte Standfläche, Z = Krugachse nach oben, Henkel in -X. Einheit mm.
+Erzeugt STEP und STL. Benötigt: pip install cadquery
 """
 import math
-import struct
 from pathlib import Path
 
 import cadquery as cq
-import numpy as np
 
 OUT = Path(__file__).resolve().parent
+V = cq.Vector
 
 # ---------------------------------------------------------------- Parameter
-R_IN = 38.0            # Innenradius Bohrung (Ø76)
-R_IN_FILLET = 6.0      # Radius Innenboden
-T_BOTTOM = 10.0        # Bodenstärke
-FREEBOARD = 20.0       # Abstand Eichstrich -> Oberkante
 TARGET_ML = 500.0
+R_IN, R_FLOOR = 38.0, 10.0      # Bohrung Ø76, Bodenradius
+T_BOTTOM = 10.0                 # Bodenstärke
+FREEBOARD = 20.0                # Eichstrich -> Rand
+R_LIP = 1.8                     # Rundung Trinkrand innen/außen
+R_FOOT = 2.0                    # Rundung Standfläche
 
-R_END = 43.0           # Außenradius oben/unten (Ø86)
-R_MID = 45.5           # Außenradius Bauchung (Ø91)
+R_END, R_MID = 44.0, 46.0       # Außenradius Enden / Bauchung
+GROOVE_R, GROOVE_DEPTH = 4.0, 1.2   # Zierrillen (Kugelfräser)
+R_GROOVE_EDGE = 1.0
 
-ROWS = 4
-PER_ROW = 9
-RING_R = 9.4           # Ringnut Mittenradius
-RING_TUBE = 2.6        # Ringnut Rohrradius (Kugelfräser Ø5,2)
-POCKET_R = 12.0        # Planfläche Außenradius
-POCKET_DEPTH = 0.8     # Tiefe der Planfläche
+ROWS, PER_ROW = 4, 9
+ISLAND_R, ISLAND_DEPTH = 5.4, 1.0   # Planfläche in Muldenmitte
+RING_R, RING_TUBE, RING_DEPTH = 8.2, 4.0, 2.8   # Ringkehle R4
+R_ISLAND, R_DIMPLE = 1.0, 1.0       # Rundungen Planfläche / Muldenrand
 
-HANDLE_D = 16.0
+HANDLE_D, HANDLE_BEND = 15.0, 22.0
+HANDLE_X = 81.5                 # Achsabstand Griffstück
+R_HANDLE = 4.0                  # Übergang Henkel -> Korpus
 
+# ------------------------------------------------------- Füllhöhe (exakt)
+# Zylinder minus Volumen, das der Bodenradius wegnimmt
+c, r = R_IN - R_FLOOR, R_FLOOR
+v_floor = math.pi * (c**2 * r + 2 * c * math.pi * r**2 / 4 + 2 * r**3 / 3)
+H_FILL = r + (TARGET_ML * 1000 - v_floor) / (math.pi * R_IN**2)
+H = T_BOTTOM + H_FILL + FREEBOARD
+Z_FILL = T_BOTTOM + H_FILL
+Z_G1, Z_G2 = 7.0, H - 20.0      # Zierrillen Fuß / Rand
+Z_H1, Z_H2 = 23.0, Z_G2 - 16.0  # Henkelanbindung
 
-# ------------------------------------------------------- Innenvolumen lösen
-def cavity(depth):
-    prof = (cq.Workplane("XZ").moveTo(0, 0).lineTo(R_IN, 0)
-            .lineTo(R_IN, depth).lineTo(0, depth).close())
-    solid = prof.revolve(360, (0, 0, 0), (0, 1, 0))
-    return solid.faces("<Z").edges().fillet(R_IN_FILLET)
-
-
-def volume_ml(h):
-    return cavity(h).val().Volume() / 1000.0
-
-
-lo, hi = 80.0, 140.0
-for _ in range(40):
-    mid = (lo + hi) / 2
-    if volume_ml(mid) < TARGET_ML:
-        lo = mid
-    else:
-        hi = mid
-H_FILL = round((lo + hi) / 2, 2)
-DEPTH = H_FILL + FREEBOARD
-H = T_BOTTOM + DEPTH
-print(f"Füllhöhe 0,5 l: {H_FILL:.2f} mm über Innenboden")
-print(f"Gesamthöhe: {H:.2f} mm, Randvoll: {volume_ml(DEPTH):.1f} ml")
-
-
-# ---------------------------------------------------------------- Außenkontur
-Z_BAND_LO = 12.0              # unterer glatter Fuß
-Z_BAND_HI = H - 26.0          # oberer glatter Rand
+# ------------------------------------------- Korpus: ein Rotationsprofil
+SAG = R_MID - R_END
+CH = Z_G2 - Z_G1
+R_ARC = (CH**2 / 4 + SAG**2) / (2 * SAG)     # Bauchung: ein Kreisbogen
+Z_MID = (Z_G1 + Z_G2) / 2
 
 
 def r_outer(z):
-    """Bauchiges Profil: Radius als Funktion der Höhe (glatte Sinuskurve)."""
-    t = min(max((z - 6.0) / (H - 12.0), 0.0), 1.0)
-    return R_END + (R_MID - R_END) * math.sin(math.pi * t)
+    return R_MID - R_ARC + math.sqrt(R_ARC**2 - (z - Z_MID)**2)
 
 
-pts = [(r_outer(z), z) for z in np.linspace(6.0, H - 6.0, 25)]
-body_prof = (cq.Workplane("XZ").moveTo(0, 0).lineTo(R_END - 1.0, 0)
-             .lineTo(R_END, 1.0).lineTo(R_END, 6.0)
-             .spline(pts[1:], includeCurrent=True)
-             .lineTo(R_END, H - 1.0).lineTo(R_END - 1.0, H)
-             .lineTo(0, H).close())
-body = body_prof.revolve(360, (0, 0, 0), (0, 1, 0))
-
-# Innenbohrung
-body = body.cut(cavity(DEPTH + 5).translate((0, 0, T_BOTTOM)))
-# Innenkante oben fasen
-body = body.faces(">Z").edges("not %LINE").edges(
-    cq.selectors.RadiusNthSelector(0)).chamfer(1.0)
-
-# Zierrillen im oberen Rand + Eichstrich innen
-for z in (H - 8.0, H - 12.0):
-    groove = cq.Solid.makeTorus(R_END + 0.6, 1.0, cq.Vector(0, 0, z),
-                                cq.Vector(0, 0, 1))
-    body = body.cut(cq.Workplane().add(groove))
-eich = cq.Solid.makeTorus(R_IN, 0.4, cq.Vector(0, 0, T_BOTTOM + H_FILL),
-                          cq.Vector(0, 0, 1))
-body = body.cut(cq.Workplane().add(eich))
-# Fußrille
-foot = cq.Solid.makeTorus(r_outer(9.0) + 0.6, 1.0, cq.Vector(0, 0, 9.0),
-                          cq.Vector(0, 0, 1))
-body = body.cut(cq.Workplane().add(foot))
+GX = R_END + GROOVE_R - GROOVE_DEPTH         # Mittelpunkt Rillenkehle
+dz = math.sqrt(GROOVE_R**2 - (GX - R_END)**2)
 
 
-# ---------------------------------------------------------- Ringmulden
-def dimple_cutter(angle_deg, z):
-    a = math.radians(angle_deg)
-    d = cq.Vector(math.cos(a), math.sin(a), 0)
-    rs = r_outer(z)
-    plane_r = rs - POCKET_DEPTH
-    # Planfläche: Zylinder von der Planebene nach außen
-    pocket = cq.Solid.makeCylinder(POCKET_R, 6.0, d * plane_r + cq.Vector(0, 0, z), d)
-    ring = cq.Solid.makeTorus(RING_R, RING_TUBE, d * plane_r + cq.Vector(0, 0, z), d)
-    return pocket.fuse(ring)
+def groove_barrel(zg, sign):
+    """Schnittpunkt Rillenkehle / Bauchung (Bisektion)"""
+    lo, hi = 0.0, GROOVE_R
+    for _ in range(80):
+        m = (lo + hi) / 2
+        if math.hypot(r_outer(zg + sign * m) - GX, m) < GROOVE_R:
+            lo = m
+        else:
+            hi = m
+    return r_outer(zg + sign * lo), zg + sign * lo
 
 
-span = Z_BAND_HI - Z_BAND_LO
-pitch_z = span / ROWS
-cutters = []
-for row in range(ROWS):
-    z = Z_BAND_LO + pitch_z * (row + 0.5)
-    offset = (360 / PER_ROW) / 2 if row % 2 else 0.0
-    for k in range(PER_ROW):
-        ang = (offset + k * 360 / PER_ROW) % 360
-        # Henkelseite (180°) freilassen
-        if abs(((ang - 180) + 180) % 360 - 180) < 30:
-            continue
-        cutters.append(dimple_cutter(ang, z))
-print(f"Mulden: {len(cutters)}")
-body = body.cut(cq.Workplane().add(cq.Compound.makeCompound(cutters)))
+p1, p2 = groove_barrel(Z_G1, 1), groove_barrel(Z_G2, -1)
+outer = (cq.Workplane("XZ").lineTo(R_END, 0).lineTo(R_END, Z_G1 - dz)
+         .threePointArc((R_END - GROOVE_DEPTH, Z_G1), p1)
+         .threePointArc((R_MID, Z_MID), p2)
+         .threePointArc((R_END - GROOVE_DEPTH, Z_G2), (R_END, Z_G2 + dz))
+         .lineTo(R_END, H).lineTo(0, H).close().revolve(360, (0, 0), (0, 1)))
+# Naht der Rotationsflächen in den freien Streifen neben dem Henkel legen
+outer = outer.rotate((0, 0, 0), (0, 0, 1), 199)
 
+
+def edges_at(shape, test):
+    return [e for e in shape.Edges() if test(e)]
+
+
+def horizontal(z0, z1, rmin=0.0):
+    def t(e):
+        b = e.BoundingBox()
+        return b.zmax - b.zmin < 1e-3 and z0 < b.zmin < z1 and e.geomType() == "CIRCLE" and e.radius() > rmin
+    return t
+
+
+s = outer.val()
+s = s.fillet(R_GROOVE_EDGE, edges_at(s, horizontal(Z_G1 - 4, Z_G1 + 4)) + edges_at(s, horizontal(Z_G2 - 4, Z_G2 + 4)))
+s = s.fillet(R_FOOT, edges_at(s, horizontal(-1, 0.1)))
 
 # ---------------------------------------------------------------- Henkel
-# D-förmiger Rundstab: waagerechte Stummel, zwei Bögen R16, senkrechter Griff.
-z_top, z_bot = H - 18.0, 24.0
-HB = 16.0                       # Biegeradius
-x_in = -(R_IN + 1.5)            # Stummel beginnt in der Wand
-x1 = -(R_END + 14.0)
-x_out = x1 - HB
-path = (cq.Workplane("XZ").moveTo(x_in, z_top).lineTo(x1, z_top)
-        .radiusArc((x_out, z_top - HB), -HB)
-        .lineTo(x_out, z_bot + HB)
-        .radiusArc((x1, z_bot), -HB)
-        .lineTo(x_in, z_bot))
-profile = cq.Workplane(cq.Plane(origin=(x_in, 0, z_top), xDir=(0, 1, 0), normal=(-1, 0, 0))).circle(HANDLE_D / 2)
-handle = profile.sweep(path, transition="round")
-handle = handle.cut(cavity(DEPTH + 5).translate((0, 0, T_BOTTOM)))
-krug = body.union(handle)
-try:
-    krug = krug.edges(cq.selectors.BoxSelector((-R_MID - 2, -12, 0), (-R_END + 3, 12, H))).fillet(2.0)
-except Exception as e:  # Übergangsverrundung ist optional
-    print("Henkel-Verrundung übersprungen:", e)
-
-solid = krug.val()
-print(f"Gültig: {solid.isValid()}, Materialvolumen: {solid.Volume()/1000:.1f} cm³, "
-      f"Masse Al (2,70 g/cm³): {solid.Volume()/1000*2.70:.0f} g")
-bb = solid.BoundingBox()
-print(f"Bauraum: {bb.xlen:.1f} x {bb.ylen:.1f} x {bb.zlen:.1f} mm")
-
-cq.exporters.export(krug, str(OUT / "bierkrug_0p5l.step"))
-cq.exporters.export(krug, str(OUT / "bierkrug_0p5l.stl"), tolerance=0.1, angularTolerance=0.2)
+xi, xo, b = -41.0, -HANDLE_X, HANDLE_BEND
+q = b * (1 - math.sqrt(0.5))
+path = (cq.Workplane("XZ").moveTo(xi, Z_H2).lineTo(xo + b, Z_H2)
+        .threePointArc((xo + q, Z_H2 - q), (xo, Z_H2 - b))
+        .lineTo(xo, Z_H1 + b)
+        .threePointArc((xo + q, Z_H1 + q), (xo + b, Z_H1)).lineTo(xi, Z_H1))
+handle = (cq.Workplane(cq.Plane((xi, 0, Z_H2), (0, 1, 0), (-1, 0, 0)))
+          .circle(HANDLE_D / 2).sweep(path)).val()
+s = s.fuse(handle)
+if s.ShapeType() != "Solid":
+    s = s.Solids()[0]
 
 
-# ------------------------------------------------- Mesh für den Web-Viewer
-# Pro Fläche tesselliert: glatt innerhalb einer Fläche, scharfe Kanten dazwischen.
-P, N, I = [], [], []
-base = 0
-for f in solid.Faces():
-    vs, tris = f.tessellate(0.12, 0.25)
-    if not tris:
-        continue
-    v = np.array([[p.x, p.y, p.z] for p in vs], dtype=np.float64)
-    t = np.array(tris, dtype=np.int64)
-    fn = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
-    vn = np.zeros_like(v)
-    for j in range(3):
-        np.add.at(vn, t[:, j], fn)
-    vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
-    P.append(v); N.append(vn); I.append(t + base)
-    base += len(v)
-P = np.vstack(P).astype(np.float32)
-N = np.vstack(N)
-I = np.vstack(I).astype(np.uint32)
-with open(OUT / "bierkrug_0p5l.bin", "wb") as fh:
-    fh.write(struct.pack("<II", len(P), len(I)))
-    fh.write(P.tobytes())
-    fh.write(np.round(N * 127).astype(np.int8).tobytes())
-    fh.write(I.tobytes())
-print(f"Viewer-Mesh: {len(P)} Vertices, {len(I)} Dreiecke")
+def joint(e):
+    """Durchdringungskurve Henkel/Korpus"""
+    b = e.BoundingBox()
+    return (b.xmax < -R_END + 3 and b.xmin > -R_MID - 0.5 and abs(b.ymax) < 8 and abs(b.ymin) < 8
+            and b.zmax - b.zmin > 5)
+
+
+je = edges_at(s, joint)
+print("Henkelkanten:", len(je))
+s = s.fillet(R_HANDLE, je)
+
+# ---------------------------------------------------------------- Mulden
+def cutter(ang, z):
+    """Rotationskörper um die Flächennormale: Planfläche, Rundung, Kehle R4"""
+    w0 = RING_TUBE - RING_DEPTH                       # Mittelpunkt der Kehle
+    top = 6.0
+    # Schnitt Kehle / Planfläche
+    ui = RING_R - math.sqrt(RING_TUBE**2 - (w0 + ISLAND_DEPTH)**2)
+    prof = (cq.Workplane("XZ").moveTo(0, -ISLAND_DEPTH).lineTo(ui, -ISLAND_DEPTH)
+            .threePointArc((RING_R, -RING_DEPTH), (RING_R + RING_TUBE, w0))
+            .lineTo(RING_R + RING_TUBE, top).lineTo(0, top).close())
+    k = prof.revolve(360, (0, 0), (0, 1)).val()
+    k = k.fillet(R_ISLAND, [e for e in k.Edges() if e.geomType() == "CIRCLE"
+                            and abs(e.Center().z + ISLAND_DEPTH) < 1e-6 and e.radius() < RING_R])
+    # Normale der Bauchung (leicht geneigt)
+    ro = r_outer(z)
+    tilt = math.degrees(math.asin((z - Z_MID) / R_ARC))
+    k = k.rotate(V(0, 0, 0), V(0, 1, 0), 90 - tilt)
+    return k.translate(V(ro, 0, z)).rotate(V(0, 0, 0), V(0, 0, 1), ang)
+
+
+pitch = (Z_G2 - Z_G1 - 8.0) / ROWS
+cutters = []
+for row in range(ROWS):
+    z = Z_G1 + 4.0 + pitch * (row + 0.5)
+    for k in range(PER_ROW):
+        ang = (180 + (k + (row % 2) / 2) * 360 / PER_ROW) % 360
+        if abs(ang - 180) < 30:                       # Henkelseite bleibt frei
+            continue
+        cutters.append(cutter(ang, z))
+before = s
+s = s.cut(*cutters)
+if s.ShapeType() != "Solid":
+    s = s.Solids()[0]
+
+
+def rim(e):
+    """Muldenrand: Kante zwischen Kehle und Bauchung"""
+    b = e.BoundingBox()
+    m = e.positionAt(0.37)
+    rr = math.hypot(m.x, m.y)
+    return abs(rr - r_outer(m.z)) < 1e-3 and Z_G1 + 3 < b.zmin and b.zmax < Z_G2 - 3 and e.Length() > 20
+
+
+rims = [e for e in edges_at(s, rim)
+        if not any(e.isSame(o) for o in before.Edges())]
+rims = [e for e in rims if math.degrees(abs(math.atan2(e.Center().y, -e.Center().x))) > 25]
+print("Mulden:", len(cutters), "Randkanten:", len(rims))
+s = s.fillet(R_DIMPLE, rims)
+
+# ---------------------------------------------------------------- Bohrung
+bore = (cq.Workplane("XZ").moveTo(0, T_BOTTOM).lineTo(R_IN - R_FLOOR, T_BOTTOM)
+        .radiusArc((R_IN, T_BOTTOM + R_FLOOR), -R_FLOOR).lineTo(R_IN, H + 5).lineTo(0, H + 5).close()
+        .revolve(360, (0, 0), (0, 1)).rotate((0, 0, 0), (0, 0, 1), 199)).val()
+s = s.cut(bore)
+if s.ShapeType() != "Solid":
+    s = s.Solids()[0]
+s = s.fillet(R_LIP, edges_at(s, horizontal(H - 0.01, H + 0.01)))
+# Eichstrich: flache Kehle R1, 0,3 tief
+s = s.cut(cq.Solid.makeTorus(R_IN - 0.7, 1.0, V(0, 0, Z_FILL), V(0, 0, 1)))
+if s.ShapeType() != "Solid":
+    s = s.Solids()[0]
+
+print(f"H={H:.2f} Füllhöhe={H_FILL:.2f} Eichstrich z={Z_FILL:.2f} Reihen={pitch:.2f} Henkel z={Z_H1:.1f}/{Z_H2:.1f}")
+inner = cq.Workplane(obj=bore).intersect(cq.Workplane().box(200, 200, Z_FILL, centered=(True, True, False)))
+print(f"Volumen bis Eichstrich {inner.val().Volume()/1000:.2f} ml, gültig {s.isValid()}, "
+      f"Material {s.Volume()/1000:.1f} cm³ = {s.Volume()/1000*2.7:.0f} g")
+full = bore.intersect(cq.Workplane().box(200, 200, H, centered=(True, True, False)).val())
+print(f"Randvoll ca. {full.Volume()/1000:.0f} ml")
+cq.exporters.export(cq.Workplane(obj=s), str(OUT / "bierkrug_0p5l_5achs.step"))
+s.exportStl(str(OUT / "bierkrug_0p5l_5achs.stl"), 0.03, 0.15)
+b = s.BoundingBox()
+print(f"Bauraum {b.xlen:.1f} x {b.ylen:.1f} x {b.zlen:.1f}, x {b.xmin:.1f}..{b.xmax:.1f}")
